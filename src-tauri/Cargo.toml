@@ -1,6 +1,6 @@
 [package]
 name = "gate-desktop-widget"
-version = "1.0.0"
+version = "1.0.1"
 description = "Cross-platform desktop market & Gate read-only portfolio widget"
 authors = ["Clean-Room Implementation"]
 edition = "2021"

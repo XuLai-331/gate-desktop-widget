@@ -1,4 +1,4 @@
-name: Build and Release
+name: Build and Release All Platforms
 
 on:
   push:
@@ -10,30 +10,58 @@ permissions:
   contents: write
 
 jobs:
-  publish-tauri:
+  build-and-upload:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - os: macos-latest
             rust_target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin
-          - platform: macos-latest
+            artifact_prefix: macOS-AppleSilicon-arm64
+            kind: macos
+            optional: false
+          - os: macos-latest
             rust_target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin
-          - platform: windows-latest
+            artifact_prefix: macOS-Intel-x64
+            kind: macos
+            optional: false
+          - os: windows-latest
             rust_target: x86_64-pc-windows-msvc
-            args: --target x86_64-pc-windows-msvc
+            artifact_prefix: Windows-x64
+            kind: windows
+            optional: false
+          - os: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            artifact_prefix: Windows-arm64
+            kind: windows
+            optional: true
+          - os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            artifact_prefix: Linux-x64
+            kind: linux
+            optional: false
+          - os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            artifact_prefix: Linux-arm64
+            kind: linux
+            optional: true
 
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Use default crates.io registry on CI
+      - name: Remove local mirror config on CI
         shell: bash
         run: rm -f src-tauri/.cargo/config.toml
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -59,20 +87,55 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build and upload Tauri release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: v__VERSION__
-          releaseName: "GateDesktopWidget v__VERSION__"
-          releaseBody: |
-            ## 下载说明
-            - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `*_aarch64.dmg`
-            - **macOS (Intel)**：下载 `*_x64.dmg`
-            - **Windows 10/11 (64 位)**：下载 `*-setup.exe` 或 `*.msi`
+      - name: Build Tauri application
+        run: pnpm tauri build --target ${{ matrix.rust_target }}
 
-            > **首次打开提示**：由于未配置商业代码签名证书，macOS 首次打开如提示「无法验证开发者」，请右键点击应用选择「打开」或在「系统设置 → 隐私与安全性」点击「仍要打开」；Windows 如出现 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
-          releaseDraft: false
+      - name: Rename release artifacts clearly
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v${VERSION}"
+          OUT_DIR="release-assets"
+          mkdir -p "$OUT_DIR"
+          BUNDLE_DIR="src-tauri/target/${{ matrix.rust_target }}/release/bundle"
+
+          if [ "${{ matrix.kind }}" = "macos" ]; then
+            for f in "$BUNDLE_DIR"/dmg/*.dmg; do
+              [ -f "$f" ] && cp "$f" "$OUT_DIR/GateDesktopWidget-${TAG}-${{ matrix.artifact_prefix }}.dmg"
+            done
+          elif [ "${{ matrix.kind }}" = "windows" ]; then
+            for f in "$BUNDLE_DIR"/nsis/*.exe; do
+              [ -f "$f" ] && cp "$f" "$OUT_DIR/GateDesktopWidget-${TAG}-${{ matrix.artifact_prefix }}-Setup.exe"
+            done
+            for f in "$BUNDLE_DIR"/msi/*.msi; do
+              [ -f "$f" ] && cp "$f" "$OUT_DIR/GateDesktopWidget-${TAG}-${{ matrix.artifact_prefix }}.msi"
+            done
+          elif [ "${{ matrix.kind }}" = "linux" ]; then
+            for f in "$BUNDLE_DIR"/appimage/*.AppImage; do
+              [ -f "$f" ] && cp "$f" "$OUT_DIR/GateDesktopWidget-${TAG}-${{ matrix.artifact_prefix }}.AppImage"
+            done
+            for f in "$BUNDLE_DIR"/deb/*.deb; do
+              [ -f "$f" ] && cp "$f" "$OUT_DIR/GateDesktopWidget-${TAG}-${{ matrix.artifact_prefix }}.deb"
+            done
+          fi
+
+          ls -lh "$OUT_DIR"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+      - name: Upload renamed installers to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "GateDesktopWidget ${{ env.RELEASE_TAG }}"
+          draft: false
           prerelease: false
-          args: ${{ matrix.args }}
+          files: release-assets/*
+          body: |
+            ## 安装包下载指南（按系统和架构选择）
+            - **macOS (Apple Silicon M1/M2/M3/M4)**：`GateDesktopWidget-${{ env.RELEASE_TAG }}-macOS-AppleSilicon-arm64.dmg`
+            - **macOS (Intel)**：`GateDesktopWidget-${{ env.RELEASE_TAG }}-macOS-Intel-x64.dmg`
+            - **Windows 10/11 (64 位 x64)**：`GateDesktopWidget-${{ env.RELEASE_TAG }}-Windows-x64-Setup.exe`（或 `.msi`）
+            - **Windows (ARM64)**：`GateDesktopWidget-${{ env.RELEASE_TAG }}-Windows-arm64-Setup.exe`
+            - **Linux (x64 / ARM64)**：`.AppImage` 或 `.deb`
+
+            > **首次打开提示**：未配置商业代码签名证书。macOS 首次打开如提示「无法验证开发者」，请右键点击应用选择「打开」或在「系统设置 → 隐私与安全性」点击「仍要打开」；Windows 如出现 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
