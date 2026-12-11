@@ -546,8 +546,158 @@ pub async fn verify_credentials(
         gate_signed_get(client, creds, "/api/v4/futures/btc/positions", "").await?;
         return Ok(());
     }
+    // When both perpetuals are unchecked, verify via TradFi CFD, Stock, or Spot read-only
+    if gate_signed_get(client, creds, "/api/v4/tradfi/positions", "")
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    if gate_signed_get(client, creds, "/api/v4/stock/positions", "")
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
     gate_signed_get(client, creds, "/api/v4/spot/accounts", "").await?;
     Ok(())
+}
+
+fn extract_position_array(val: &Value) -> Vec<&Value> {
+    if let Some(arr) = val.as_array() {
+        return arr.iter().collect();
+    }
+    for key in ["list", "positions", "items", "data"] {
+        if let Some(sub) = val.get(key) {
+            if let Some(arr) = sub.as_array() {
+                return arr.iter().collect();
+            }
+            if let Some(inner) = sub.get("list").and_then(|v| v.as_array()) {
+                return inner.iter().collect();
+            }
+            if let Some(inner) = sub.get("positions").and_then(|v| v.as_array()) {
+                return inner.iter().collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn first_f64(item: &Value, keys: &[&str]) -> f64 {
+    for k in keys {
+        if let Some(v) = item.get(*k) {
+            let parsed = parse_f64(Some(v));
+            if parsed != 0.0 {
+                return parsed;
+            }
+        }
+    }
+    0.0
+}
+
+fn first_str<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) = item.get(*k).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn parse_cfd_positions(val: &Value) -> Vec<PositionItem> {
+    let mut out = Vec::new();
+    for item in extract_position_array(val) {
+        let raw_size = first_f64(item, &["volume", "size", "lots", "quantity", "position_size"]);
+        if raw_size.abs() < 1e-9 {
+            continue;
+        }
+        let symbol = first_str(item, &["symbol", "instrument", "contract", "name"])
+            .unwrap_or("CFD")
+            .to_string();
+        let dir_str = first_str(item, &["direction", "side", "type"])
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let side = if dir_str.contains("sell") || dir_str.contains("short") || raw_size < 0.0 {
+            "空"
+        } else {
+            "多"
+        }
+        .to_string();
+        let entry_price = first_f64(item, &["price_open", "open_price", "entry_price", "avg_price"]);
+        let mark_price = first_f64(
+            item,
+            &["price_current", "current_price", "mark_price", "last_price"],
+        );
+        let unrealized_pnl = first_f64(item, &["unrealized_pnl", "unrealised_pnl", "profit", "pnl"]);
+        let liq_raw = first_f64(item, &["liquidation_price", "liq_price"]);
+        let liq_price = if liq_raw > 0.0 { Some(liq_raw) } else { None };
+        let liq_distance_pct = liq_price.and_then(|liq| {
+            if mark_price > 0.0 {
+                Some(((mark_price - liq).abs() / mark_price) * 100.0)
+            } else {
+                None
+            }
+        });
+        let sl_raw = first_f64(item, &["price_sl", "stop_loss", "sl_price"]);
+        let tp_raw = first_f64(item, &["price_tp", "take_profit", "tp_price"]);
+        let leverage = first_str(item, &["leverage"]).map(|s| format!("{s}x"));
+
+        out.push(PositionItem {
+            category: "Gate CFD".to_string(),
+            symbol,
+            side,
+            size: raw_size.abs(),
+            size_unit: "手".to_string(),
+            entry_price,
+            mark_price,
+            unrealized_pnl,
+            liq_price,
+            liq_distance_pct,
+            stop_loss_price: if sl_raw > 0.0 { Some(sl_raw) } else { None },
+            take_profit_price: if tp_raw > 0.0 { Some(tp_raw) } else { None },
+            leverage,
+        });
+    }
+    out
+}
+
+fn parse_stock_positions(val: &Value) -> Vec<PositionItem> {
+    let mut out = Vec::new();
+    for item in extract_position_array(val) {
+        let raw_size = first_f64(item, &["quantity", "shares", "size", "available", "position"]);
+        if raw_size.abs() < 1e-9 {
+            continue;
+        }
+        let symbol = first_str(item, &["symbol", "ticker", "stock_code", "name"])
+            .unwrap_or("STOCK")
+            .to_string();
+        let side = if raw_size < 0.0 { "空" } else { "多" }.to_string();
+        let entry_price = first_f64(item, &["avg_price", "cost_price", "entry_price", "open_price"]);
+        let mark_price = first_f64(
+            item,
+            &["market_price", "last_price", "current_price", "mark_price"],
+        );
+        let unrealized_pnl = first_f64(item, &["unrealized_pnl", "unrealised_pnl", "pnl", "profit"]);
+
+        out.push(PositionItem {
+            category: "Gate 股票".to_string(),
+            symbol,
+            side,
+            size: raw_size.abs(),
+            size_unit: "股".to_string(),
+            entry_price,
+            mark_price,
+            unrealized_pnl,
+            liq_price: None,
+            liq_distance_pct: None,
+            stop_loss_price: None,
+            take_profit_price: None,
+            leverage: None,
+        });
+    }
+    out
 }
 
 /// Extract stop-loss & take-profit prices per contract from Gate open price_orders.
@@ -717,6 +867,28 @@ pub async fn fetch_portfolio(
                 positions.extend(parse_futures_positions(&val, "BTC 币本位", &sl_map));
             }
             Err(e) => warnings.push(format!("BTC 币本位: {e}")),
+        }
+    }
+
+    // Automatically read Gate TradFi CFD & Gate Stock positions when permitted
+    let (cfd_res, stock_res) = tokio::join!(
+        gate_signed_get(client, creds, "/api/v4/tradfi/positions", ""),
+        gate_signed_get(client, creds, "/api/v4/stock/positions", ""),
+    );
+    if let Ok(val) = cfd_res {
+        any_ok = true;
+        positions.extend(parse_cfd_positions(&val));
+    } else if !enable_usdt_perp && !enable_btc_perp {
+        if let Err(e) = cfd_res {
+            warnings.push(format!("Gate CFD: {e}"));
+        }
+    }
+    if let Ok(val) = stock_res {
+        any_ok = true;
+        positions.extend(parse_stock_positions(&val));
+    } else if !enable_usdt_perp && !enable_btc_perp && !any_ok {
+        if let Err(e) = stock_res {
+            warnings.push(format!("Gate 股票: {e}"));
         }
     }
 

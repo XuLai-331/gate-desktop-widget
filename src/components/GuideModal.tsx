@@ -26,7 +26,7 @@ export const GuideModal: React.FC<Props> = ({ onClose }) => {
             <ol className="guide-list">
               <li>登录 Gate 网页版，点击右上角头像 → 进入「API 管理」→ 点击「创建 API Key」。</li>
               <li>账户类型选择「交易账户」，使用 API v4，备注可填写「桌面行情只读」。</li>
-              <li>权限仅勾选「永续合约 → 只读」（切勿勾选交易、转账或提现权限）。</li>
+              <li>权限仅勾选要查看的只读项：「永续合约 → 只读」、以及（如有）CFD / 股票「只读」，切勿勾选交易、转账或提现权限。</li>
               <li>建议绑定你当前电脑的公网出口 IP 白名单以进一步提升安全性。</li>
               <li>完成安全验证后，分别复制 Key 和 Secret 粘贴回本软件「设置」页，或保存为两行 TXT（<code>Key=...</code> 和 <code>Secret=...</code>）点击「从文件读取」。</li>
             </ol>

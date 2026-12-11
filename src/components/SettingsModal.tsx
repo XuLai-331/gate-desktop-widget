@@ -358,6 +358,9 @@ export const SettingsModal: React.FC<Props> = ({
                 <span>BTC 币本位</span>
               </label>
             </div>
+            <div className="muted-mini">
+              Gate CFD（手）和 Gate 股票（股）仓位会自动读取（需开启对应只读权限，无仓位时自动隐藏；仅看这两类时可取消上方永续勾选）。
+            </div>
           </section>
 
           <section className="setting-section">
